@@ -1,0 +1,5 @@
+spring:
+  application:
+    name: mock-gateway
+server:
+  port: 8081   # wallet-app keeps 8080
