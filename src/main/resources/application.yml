@@ -1,0 +1,23 @@
+spring:
+  application:
+    name: wallet-system
+  datasource:
+    url: jdbc:postgresql://localhost:5432/wallet
+    username: wallet
+    password: wallet   # NOTE: hardcoded for local dev only; use env vars/secrets in real deployments
+    hikari:
+      maximum-pool-size: 10
+      # Bound how long a request waits for a wallet row lock, so a stuck tx can't exhaust the pool.
+      # Applied per connection, so it also holds under Testcontainers' @ServiceConnection URL.
+      connection-init-sql: SET lock_timeout = '5s'
+  jpa:
+    hibernate:
+      ddl-auto: validate   # Flyway owns the schema; Hibernate only checks entities match it
+    open-in-view: false    # no lazy loading in controllers; keeps DB connections short-lived
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+logging:
+  pattern:
+    level: "%5p [%X{requestId:-}]"
