@@ -36,7 +36,7 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(InsufficientBalanceException.class)
     ResponseEntity<ErrorResponse> insufficient(InsufficientBalanceException e) {
-        return build(HttpStatus.UNPROCESSABLE_ENTITY, "INSUFFICIENT_BALANCE", e.getMessage());
+        return build(HttpStatus.UNPROCESSABLE_CONTENT, "INSUFFICIENT_BALANCE", e.getMessage());
     }
 
     @ExceptionHandler(IdempotencyConflictException.class)
