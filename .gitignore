@@ -39,3 +39,6 @@ build/
 .DS_Store
 ### IntelliJ (whole folder: user-specific) ###
 .idea/
+
+### Local secrets ###
+.env
