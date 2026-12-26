@@ -2,9 +2,9 @@ spring:
   application:
     name: wallet-system
   datasource:
-    url: jdbc:postgresql://localhost:5432/wallet
-    username: wallet
-    password: wallet   # NOTE: hardcoded for local dev only; use env vars/secrets in real deployments
+    url: ${DB_URL}
+    username: ${DB_USERNAME}
+    password: ${DB_PASSWORD}
     hikari:
       maximum-pool-size: 10
       # Bound how long a request waits for a wallet row lock, so a stuck tx can't exhaust the pool.
