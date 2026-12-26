@@ -54,7 +54,7 @@ class WalletApiTest extends AbstractIntegrationTest {
     @Test @DisplayName("debit more than the balance -> 422 INSUFFICIENT_BALANCE, balance and ledger unchanged")
     void insufficientBalance() throws Exception {
         UUID w = fundedWallet("10.00");
-        debit(w, key(), "10.01").andExpect(status().isUnprocessableEntity())
+        debit(w, key(), "10.01").andExpect(status().isUnprocessableContent())
                 .andExpect(jsonPath("$.code").value("INSUFFICIENT_BALANCE"))
                 .andExpect(jsonPath("$.message").isNotEmpty())
                 .andExpect(jsonPath("$.timestamp").isNotEmpty());
@@ -131,7 +131,7 @@ class WalletApiTest extends AbstractIntegrationTest {
     void transferInsufficient() throws Exception {
         UUID a = fundedWallet("10.00");
         UUID b = fundedWallet("5.00");
-        transfer(a, b, key(), "10.01").andExpect(status().isUnprocessableEntity())
+        transfer(a, b, key(), "10.01").andExpect(status().isUnprocessableContent())
                 .andExpect(jsonPath("$.code").value("INSUFFICIENT_BALANCE"));
         assertBalance(a, 10.0);
         assertBalance(b, 5.0);
