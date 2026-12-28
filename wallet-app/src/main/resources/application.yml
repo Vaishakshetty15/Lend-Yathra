@@ -21,3 +21,7 @@ spring:
 logging:
   pattern:
     level: "%5p [%X{requestId:-}]"
+
+ledger:
+  reconciliation:
+    cron: "0 */15 * * * *"   # every 15 minutes
