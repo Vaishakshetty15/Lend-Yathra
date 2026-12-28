@@ -16,7 +16,7 @@ transfer between wallets, and read a transaction history. Loans, auth and the pa
 ## Stack
 
 Java 21, Spring Boot 4.2, Spring Data JPA (Hibernate 7), Postgres 16, Flyway,
-Testcontainers, Maven (wrapper included).
+Testcontainers, jqwik, Maven (wrapper included).
 
 ## Running it
 
@@ -42,6 +42,8 @@ If `JAVA_HOME` isn't already a JDK 21, point it at one first, since the build ne
 
 The integration tests start their own Postgres through Testcontainers, so Docker has to be running.
 They don't need `.env`.
+
+Property tests (jqwik) run random sequences of movements against the posting logic and check the books still agree.
 
 ## API
 
@@ -72,5 +74,7 @@ Errors come back in one shape: `{"code": "...", "message": "...", "timestamp": "
   and a transfer locks both wallets in id order, so two opposite transfers can't deadlock.
 - The platform's own accounts are never locked and cache no balance. Nearly every movement would queue on them,
   so their balance is summed from the postings.
+- A reconciliation job runs every 15 minutes and checks that total debits equal total credits and that every
+  wallet's cached balance matches its postings. It logs any drift and doesn't try to fix it.
 - Reusing an `Idempotency-Key` with the same request returns the original result. Reusing it with a different
   request is a 409.
