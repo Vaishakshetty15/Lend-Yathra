@@ -9,14 +9,17 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * The only writer of the ledger.
+ * The only writer of the ledger, and how the rest of the app reads it.
  *
  * Wallet accounts have a cached balance on the wallet row, updated here under a row lock (all wallets of an
  * entry locked together, in id order). System accounts are never locked and cache nothing: every movement
@@ -77,6 +80,18 @@ public class PostingService {
         Account account = systemAccount(system);
         BigDecimal net = postings.debitsMinusCredits(account.getId()).setScale(2);
         return account.getType().isDebitNormal() ? net : net.negate();
+    }
+
+    /** A wallet's postings, newest first. The pageable's sort is ignored. */
+    @Transactional(readOnly = true)
+    public Page<WalletMovement> history(UUID walletId, Pageable pageable) {
+        return postings.movements(walletId, pageable);
+    }
+
+    /** What one operation did to one wallet. */
+    @Transactional(readOnly = true)
+    public Optional<WalletMovement> movement(UUID walletId, String sourceType, UUID sourceId) {
+        return postings.movement(walletId, sourceType, sourceId);
     }
 
     private record Resolved(UUID accountId, Direction direction, BigDecimal amount, BigDecimal balanceAfter) {}

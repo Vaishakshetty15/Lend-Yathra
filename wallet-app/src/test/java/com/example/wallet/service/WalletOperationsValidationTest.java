@@ -4,14 +4,19 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
-import com.example.wallet.domain.LedgerEntry;
-import com.example.wallet.domain.TxType;
+import com.example.wallet.domain.Adjustment;
+import com.example.wallet.domain.Transfer;
 import com.example.wallet.domain.Wallet;
-import com.example.wallet.dto.TransactionResponse;
+import com.example.wallet.dto.AdjustmentResponse;
 import com.example.wallet.exception.*;
-import com.example.wallet.repository.LedgerRepository;
+import com.example.wallet.ledger.Direction;
+import com.example.wallet.ledger.PostingService;
+import com.example.wallet.ledger.WalletMovement;
+import com.example.wallet.repository.AdjustmentRepository;
+import com.example.wallet.repository.TransferRepository;
 import com.example.wallet.repository.WalletRepository;
 import java.math.BigDecimal;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -30,13 +35,15 @@ import org.springframework.dao.DataIntegrityViolationException;
 class WalletOperationsValidationTest {
 
     @Mock WalletRepository wallets;
-    @Mock LedgerRepository ledger;
+    @Mock TransferRepository transfers;
+    @Mock AdjustmentRepository adjustments;
+    @Mock PostingService ledger;
     WalletOperations ops;
 
     final UUID walletId = UUID.randomUUID();
 
     @BeforeEach
-    void setUp() { ops = new WalletOperations(wallets, ledger); }
+    void setUp() { ops = new WalletOperations(wallets, transfers, adjustments, ledger); }
 
     @ParameterizedTest(name = "amount {0} is rejected")
     @ValueSource(strings = {"0", "0.00", "-1", "-0.01", "1.234", "0.001", "1.230"})
@@ -58,74 +65,101 @@ class WalletOperationsValidationTest {
         assertEquals(new BigDecimal(p[1]), WalletOperations.normalizeAmount(new BigDecimal(p[0])));
     }
 
-    @Test @DisplayName("credit with an invalid amount never touches the database")
+    @Test @DisplayName("adjustment with an invalid amount never touches the database")
     void invalidAmountNoDbAccess() {
-        assertThrows(InvalidRequestException.class, () -> ops.credit(walletId, new BigDecimal("0"), "k"));
-        verifyNoInteractions(wallets, ledger);
+        assertThrows(InvalidRequestException.class,
+                () -> ops.adjust(walletId, Direction.CREDIT, new BigDecimal("0"), "r", "k"));
+        verifyNoInteractions(wallets, adjustments, ledger);
     }
 
     @Test @DisplayName("transfer to the same wallet is rejected before any lock is taken")
     void selfTransfer() {
         assertThrows(InvalidRequestException.class, () -> ops.transfer(walletId, walletId, BigDecimal.TEN, "k"));
-        verifyNoInteractions(wallets, ledger);
+        verifyNoInteractions(wallets, transfers, ledger);
     }
 
-    @Test @DisplayName("credit to an unknown wallet -> 404 and no ledger write")
+    @Test @DisplayName("adjusting an unknown wallet -> 404 and nothing written")
     void unknownWallet() {
         when(wallets.findByIdForUpdate(walletId)).thenReturn(Optional.empty());
-        assertThrows(WalletNotFoundException.class, () -> ops.credit(walletId, BigDecimal.TEN, "k"));
-        verifyNoInteractions(ledger);
+        assertThrows(WalletNotFoundException.class,
+                () -> ops.adjust(walletId, Direction.CREDIT, BigDecimal.TEN, "r", "k"));
+        verifyNoInteractions(adjustments, ledger);
     }
 
-    @Test @DisplayName("transfer where the lock query finds only one wallet -> 404 and no ledger write")
+    @Test @DisplayName("transfer where the lock query finds only one wallet -> 404 and nothing written")
     void transferMissingCounterparty() {
         UUID other = UUID.randomUUID();
         Wallet only = mock(Wallet.class);
         when(only.getId()).thenReturn(walletId);
         when(wallets.findAllByIdInForUpdate(any())).thenReturn(List.of(only));
         assertThrows(WalletNotFoundException.class, () -> ops.transfer(walletId, other, BigDecimal.TEN, "k"));
-        verifyNoInteractions(ledger);
+        verifyNoInteractions(transfers, ledger);
     }
 
-    @Test @DisplayName("replay with the same key and amount returns the stored result, writes nothing")
+    @Test @DisplayName("replay with the same key and request returns the stored result, writes nothing")
     void replayReturnsStored() {
-        stubLockedWallet();
-        LedgerEntry stored = new LedgerEntry(walletId, TxType.CREDIT, new BigDecimal("100.50"), new BigDecimal("100.50"), null, null, "k");
-        when(ledger.findByWalletIdAndIdempotencyKey(walletId, "k")).thenReturn(Optional.of(stored));
+        stubStored(Direction.CREDIT, "100.50");
+        when(ledger.movement(any(), any(), any())).thenReturn(Optional.of(new WalletMovement(UUID.randomUUID(),
+                Adjustment.SOURCE_TYPE, UUID.randomUUID(), Direction.CREDIT, new BigDecimal("100.50"),
+                new BigDecimal("100.50"), Instant.now())));
 
-        TransactionResponse r = ops.credit(walletId, new BigDecimal("100.5"), "k"); // 100.5 == 100.50
+        AdjustmentResponse r = ops.adjust(walletId, Direction.CREDIT, new BigDecimal("100.5"), "r", "k"); // 100.5 == 100.50
         assertEquals(new BigDecimal("100.50"), r.amount());
-        verify(ledger, never()).save(any());
+        assertEquals(new BigDecimal("100.50"), r.balanceAfter());
+        verify(adjustments, never()).save(any());
+        verify(ledger, never()).post(any());
     }
 
     @Test @DisplayName("same key with a different amount -> idempotency conflict, writes nothing")
     void replayDifferentAmount() {
-        stubLockedWallet();
-        when(ledger.findByWalletIdAndIdempotencyKey(walletId, "k")).thenReturn(Optional.of(
-                new LedgerEntry(walletId, TxType.CREDIT, new BigDecimal("100.50"), new BigDecimal("100.50"), null, null, "k")));
-        assertThrows(IdempotencyConflictException.class, () -> ops.credit(walletId, new BigDecimal("5"), "k"));
-        verify(ledger, never()).save(any());
+        stubStored(Direction.CREDIT, "100.50");
+        assertThrows(IdempotencyConflictException.class,
+                () -> ops.adjust(walletId, Direction.CREDIT, new BigDecimal("5"), "r", "k"));
+        verifyNoInteractions(ledger);
     }
 
-    @Test @DisplayName("same key used for a different operation type -> idempotency conflict")
-    void replayDifferentType() {
-        stubLockedWallet();
-        when(ledger.findByWalletIdAndIdempotencyKey(walletId, "k")).thenReturn(Optional.of(
-                new LedgerEntry(walletId, TxType.CREDIT, new BigDecimal("10.00"), new BigDecimal("10.00"), null, null, "k")));
-        assertThrows(IdempotencyConflictException.class, () -> ops.debit(walletId, BigDecimal.TEN, "k"));
+    @Test @DisplayName("same key used for the other direction -> idempotency conflict")
+    void replayDifferentDirection() {
+        stubStored(Direction.CREDIT, "10.00");
+        assertThrows(IdempotencyConflictException.class,
+                () -> ops.adjust(walletId, Direction.DEBIT, BigDecimal.TEN, "r", "k"));
+    }
+
+    @Test @DisplayName("same key with a different reason -> idempotency conflict")
+    void replayDifferentReason() {
+        stubStored(Direction.CREDIT, "10.00");
+        assertThrows(IdempotencyConflictException.class,
+                () -> ops.adjust(walletId, Direction.CREDIT, BigDecimal.TEN, "other", "k"));
+    }
+
+    @Test @DisplayName("transfer key reused for a different target -> idempotency conflict, writes nothing")
+    void transferReplayDifferentTarget() {
+        UUID to = UUID.randomUUID();
+        Wallet from = mock(Wallet.class);
+        Wallet other = mock(Wallet.class);
+        when(from.getId()).thenReturn(walletId);
+        when(other.getId()).thenReturn(to);
+        when(wallets.findAllByIdInForUpdate(any())).thenReturn(List.of(from, other));
+        when(transfers.findByFromWalletIdAndIdempotencyKey(walletId, "k"))
+                .thenReturn(Optional.of(new Transfer(walletId, UUID.randomUUID(), new BigDecimal("10.00"), "k")));
+
+        assertThrows(IdempotencyConflictException.class, () -> ops.transfer(walletId, to, BigDecimal.TEN, "k"));
+        verifyNoInteractions(ledger);
     }
 
     @Test @DisplayName("only the idempotency constraint counts as a replay; CHECK/FK violations do not")
     void constraintMatching() {
         var idem = new DataIntegrityViolationException("x", new RuntimeException(
-                "ERROR: duplicate key value violates unique constraint \"uq_wallet_idem\""));
+                "ERROR: duplicate key value violates unique constraint \"uq_transfer_idem\""));
         var check = new DataIntegrityViolationException("x", new RuntimeException(
                 "ERROR: new row violates check constraint \"ck_balance_non_negative\""));
-        assertTrue(WalletService.isViolationOf(idem, WalletService.IDEMPOTENCY_CONSTRAINT));
-        assertFalse(WalletService.isViolationOf(check, WalletService.IDEMPOTENCY_CONSTRAINT));
+        assertTrue(WalletService.isViolationOf(idem, WalletService.TRANSFER_CONSTRAINT));
+        assertFalse(WalletService.isViolationOf(check, WalletService.TRANSFER_CONSTRAINT));
     }
 
-    private void stubLockedWallet() {
+    private void stubStored(Direction direction, String amount) {
         when(wallets.findByIdForUpdate(walletId)).thenReturn(Optional.of(new Wallet(UUID.randomUUID())));
+        when(adjustments.findByWalletIdAndIdempotencyKey(walletId, "k"))
+                .thenReturn(Optional.of(new Adjustment(walletId, direction, new BigDecimal(amount), "r", "k")));
     }
 }

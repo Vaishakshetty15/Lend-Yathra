@@ -57,14 +57,21 @@ public abstract class AbstractIntegrationTest {
         return w;
     }
 
+    protected static final String REASON = "test adjustment";
+
+    /** Money in and out of a wallet goes through the admin adjustment endpoint. */
     protected ResultActions credit(UUID wallet, String key, String amount) throws Exception {
-        return mvc.perform(post("/wallets/{id}/credit", wallet).header("Idempotency-Key", key)
-                .contentType(JSON).content("{\"amount\":" + amount + "}"));
+        return adjust(wallet, key, "CREDIT", amount);
     }
 
     protected ResultActions debit(UUID wallet, String key, String amount) throws Exception {
-        return mvc.perform(post("/wallets/{id}/debit", wallet).header("Idempotency-Key", key)
-                .contentType(JSON).content("{\"amount\":" + amount + "}"));
+        return adjust(wallet, key, "DEBIT", amount);
+    }
+
+    private ResultActions adjust(UUID wallet, String key, String direction, String amount) throws Exception {
+        return mvc.perform(post("/admin/wallets/{id}/adjustments", wallet).header("Idempotency-Key", key)
+                .contentType(JSON).content("{\"direction\":\"" + direction + "\",\"amount\":" + amount
+                        + ",\"reason\":\"" + REASON + "\"}"));
     }
 
     protected ResultActions transfer(UUID from, UUID to, String key, String amount) throws Exception {
@@ -78,7 +85,8 @@ public abstract class AbstractIntegrationTest {
     }
 
     protected int ledgerRows(UUID wallet) {
-        return jdbc.queryForObject("select count(*) from transactions where wallet_id = ?", Integer.class, wallet);
+        return jdbc.queryForObject("select count(*) from postings p join accounts a on a.id = p.account_id "
+                + "where a.wallet_id = ?", Integer.class, wallet);
     }
 
     protected static String body(ResultActions r) throws Exception {
