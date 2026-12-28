@@ -38,17 +38,23 @@ class WalletApiTest extends AbstractIntegrationTest {
         mvc.perform(post("/wallets").contentType(JSON).content("{\"userId\":\"not-a-uuid\"}")).andExpect(status().isBadRequest());
     }
 
-    // ---------- credit / debit ----------
+    // ---------- admin adjustments ----------
 
     @Test @DisplayName("credit 100.50 then debit 40.00: balance 60.50 and two ledger rows with balanceAfter")
     void creditThenDebit() throws Exception {
         UUID w = newWallet();
         credit(w, key(), "100.50").andExpect(status().isOk())
-                .andExpect(jsonPath("$.type").value("CREDIT")).andExpect(jsonPath("$.balanceAfter").value(100.5));
+                .andExpect(jsonPath("$.direction").value("CREDIT")).andExpect(jsonPath("$.balanceAfter").value(100.5))
+                .andExpect(jsonPath("$.reason").value(REASON));
         debit(w, key(), "40.00").andExpect(status().isOk())
-                .andExpect(jsonPath("$.type").value("DEBIT")).andExpect(jsonPath("$.balanceAfter").value(60.5));
+                .andExpect(jsonPath("$.direction").value("DEBIT")).andExpect(jsonPath("$.balanceAfter").value(60.5));
         assertBalance(w, 60.5);
         assertEquals(2, ledgerRows(w));
+        mvc.perform(get("/wallets/{id}/transactions", w))
+                .andExpect(jsonPath("$.content[0].type").value("DEBIT"))
+                .andExpect(jsonPath("$.content[0].balanceAfter").value(60.5))
+                .andExpect(jsonPath("$.content[0].transferId").isEmpty())
+                .andExpect(jsonPath("$.content[1].type").value("CREDIT"));
     }
 
     @Test @DisplayName("debit more than the balance -> 422 INSUFFICIENT_BALANCE, balance and ledger unchanged")
@@ -79,26 +85,46 @@ class WalletApiTest extends AbstractIntegrationTest {
         assertEquals(0, ledgerRows(w));
     }
 
-    @Test @DisplayName("missing amount field and malformed JSON -> 400")
+    @Test @DisplayName("missing fields, unknown direction, blank or >255 char reason and malformed JSON -> 400")
     void malformedBodies() throws Exception {
         UUID w = newWallet();
-        for (String body : new String[]{"{}", "{amount", ""}) {
-            mvc.perform(post("/wallets/{id}/credit", w).header("Idempotency-Key", key()).contentType(JSON).content(body))
+        String[] bodies = {"{}", "{amount", "",
+                "{\"amount\":1,\"reason\":\"r\"}",
+                "{\"direction\":\"CREDIT\",\"reason\":\"r\"}",
+                "{\"direction\":\"CREDIT\",\"amount\":1}",
+                "{\"direction\":\"IN\",\"amount\":1,\"reason\":\"r\"}",
+                "{\"direction\":\"CREDIT\",\"amount\":1,\"reason\":\"  \"}",
+                "{\"direction\":\"CREDIT\",\"amount\":1,\"reason\":\"" + "r".repeat(256) + "\"}"};
+        for (String body : bodies) {
+            mvc.perform(post("/admin/wallets/{id}/adjustments", w).header("Idempotency-Key", key())
+                            .contentType(JSON).content(body))
                     .andExpect(status().isBadRequest());
         }
+        assertEquals(0, ledgerRows(w));
     }
 
     @Test @DisplayName("missing, blank or >100 char Idempotency-Key -> 400")
     void badIdempotencyKey() throws Exception {
         UUID w = newWallet();
-        mvc.perform(post("/wallets/{id}/credit", w).contentType(JSON).content("{\"amount\":1}"))
+        mvc.perform(post("/admin/wallets/{id}/adjustments", w).contentType(JSON)
+                        .content("{\"direction\":\"CREDIT\",\"amount\":1,\"reason\":\"r\"}"))
                 .andExpect(status().isBadRequest());
         credit(w, " ", "1").andExpect(status().isBadRequest());
         credit(w, "k".repeat(101), "1").andExpect(status().isBadRequest());
         assertEquals(0, ledgerRows(w));
     }
 
-    @Test @DisplayName("unknown wallet -> 404 on balance, credit, debit and transactions; bad UUID -> 400")
+    @Test @DisplayName("the old customer credit and debit endpoints are gone")
+    void customerCreditDebitRemoved() throws Exception {
+        UUID w = newWallet();
+        for (String path : new String[]{"/wallets/{id}/credit", "/wallets/{id}/debit"}) {
+            mvc.perform(post(path, w).header("Idempotency-Key", key()).contentType(JSON).content("{\"amount\":1}"))
+                    .andExpect(status().isNotFound());
+        }
+        assertBalance(w, 0.0);
+    }
+
+    @Test @DisplayName("unknown wallet -> 404 on balance, adjustments and transactions; bad UUID -> 400")
     void unknownWallet() throws Exception {
         UUID ghost = UUID.randomUUID();
         mvc.perform(get("/wallets/{id}/balance", ghost)).andExpect(status().isNotFound())
@@ -111,7 +137,7 @@ class WalletApiTest extends AbstractIntegrationTest {
 
     // ---------- transfers ----------
 
-    @Test @DisplayName("transfer: both balances move, two ledger rows share one transferId")
+    @Test @DisplayName("transfer: both balances move, one journal entry debits the sender and credits the receiver")
     void transferHappyPath() throws Exception {
         UUID a = fundedWallet("100.00");
         UUID b = newWallet();
@@ -122,9 +148,13 @@ class WalletApiTest extends AbstractIntegrationTest {
 
         assertBalance(a, 69.75);
         assertBalance(b, 30.25);
-        assertEquals(2, jdbc.queryForObject("select count(*) from transactions where transfer_id = ?", Integer.class, transferId));
-        assertEquals(a, jdbc.queryForObject("select wallet_id from transactions where transfer_id = ? and type = 'TRANSFER_OUT'", UUID.class, transferId));
-        assertEquals(b, jdbc.queryForObject("select wallet_id from transactions where transfer_id = ? and type = 'TRANSFER_IN'", UUID.class, transferId));
+        String postingSql = """
+                select a.wallet_id from postings p
+                join accounts a on a.id = p.account_id
+                join journal_entries e on e.id = p.journal_entry_id
+                where e.source_type = 'TRANSFER' and e.source_id = ? and p.direction = ?""";
+        assertEquals(a, jdbc.queryForObject(postingSql, UUID.class, transferId, "DEBIT"));
+        assertEquals(b, jdbc.queryForObject(postingSql, UUID.class, transferId, "CREDIT"));
     }
 
     @Test @DisplayName("transfer with insufficient funds -> 422, neither wallet changes, no ledger rows")
@@ -175,7 +205,10 @@ class WalletApiTest extends AbstractIntegrationTest {
         credit(w, k, "100.50").andExpect(status().isOk());
         credit(w, k, "5.00").andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value("IDEMPOTENCY_CONFLICT"));
-        debit(w, k, "100.50").andExpect(status().isConflict()); // different type, same key
+        debit(w, k, "100.50").andExpect(status().isConflict()); // different direction, same key
+        mvc.perform(post("/admin/wallets/{id}/adjustments", w).header("Idempotency-Key", k).contentType(JSON)
+                        .content("{\"direction\":\"CREDIT\",\"amount\":100.50,\"reason\":\"another\"}"))
+                .andExpect(status().isConflict());
         assertBalance(w, 100.5);
         assertEquals(1, ledgerRows(w));
     }
@@ -252,13 +285,21 @@ class WalletApiTest extends AbstractIntegrationTest {
                 () -> jdbc.update("update wallets set balance = -1 where id = ?", w));
     }
 
-    @Test @DisplayName("DB UNIQUE(wallet_id, idempotency_key) rejects a duplicate key even without the lock")
+    @Test @DisplayName("DB UNIQUE constraints reject a duplicate key even without the lock")
     void dbRejectsDuplicateKey() throws Exception {
         UUID w = newWallet();
-        String sql = "insert into transactions(id, wallet_id, type, amount, balance_after, idempotency_key, created_at)"
-                + " values (?, ?, 'CREDIT', 1, 1, 'dup', now())";
-        jdbc.update(sql, UUID.randomUUID(), w);
-        assertThrows(DataIntegrityViolationException.class, () -> jdbc.update(sql, UUID.randomUUID(), w));
+        UUID other = newWallet();
+        String transferSql = "insert into transfers(id, from_wallet_id, to_wallet_id, amount, idempotency_key, created_at)"
+                + " values (?, ?, ?, 1, 'dup', now())";
+        jdbc.update(transferSql, UUID.randomUUID(), w, other);
+        assertThrows(DataIntegrityViolationException.class,
+                () -> jdbc.update(transferSql, UUID.randomUUID(), w, other));
+
+        String adjustmentSql = "insert into adjustments(id, wallet_id, direction, amount, reason, idempotency_key,"
+                + " created_at) values (?, ?, 'CREDIT', 1, 'r', 'dup', now())";
+        jdbc.update(adjustmentSql, UUID.randomUUID(), w);
+        assertThrows(DataIntegrityViolationException.class,
+                () -> jdbc.update(adjustmentSql, UUID.randomUUID(), w));
     }
 
     @Test @DisplayName("every error has the {code, message, timestamp} shape; unknown route keeps its 404")
